@@ -423,18 +423,45 @@ def admin_targeted_cleanup():
             keep = next((r for r in group if r not in blanks), group[0])
             doomed.extend(r for r in blanks if r["id"] != keep["id"])
     report = [{"id": r["id"], "date": r["publish_date"], "title": r["title"]} for r in doomed]
+
+    # Two real Targeted ideas sharing a day: the later one moves (with its
+    # highlights/repost) into the nearest LATER rhythm slot still held by an
+    # untouched placeholder, and that placeholder gives way.
+    doomed_ids = {r["id"] for r in doomed}
+    taken = set()
+    moves, give_way = [], []
+    for d in sorted(by_date):
+        real = [r for r in by_date[d] if r["id"] not in doomed_ids and not _is_untouched_placeholder(r["id"], default_title)]
+        if len(real) < 2:
+            continue
+        for extra in sorted(real, key=lambda r: r["id"])[1:]:
+            slot = None
+            for later in sorted(x for x in by_date if x > d and x in rhythm and x not in taken):
+                grp = [r for r in by_date[later] if r["id"] not in doomed_ids]
+                if len(grp) == 1 and _is_untouched_placeholder(grp[0]["id"], default_title):
+                    slot = (later, grp[0])
+                    break
+            if slot:
+                taken.add(slot[0])
+                give_way.append(slot[1])
+                moves.append({"id": extra["id"], "title": extra["title"], "from": d, "to": slot[0]})
     if data.get("dry_run", True):
-        return jsonify({"dry_run": True, "rule_id": rule["id"], "would_delete": report, "count": len(report)})
-    for r in doomed:
+        return jsonify({"dry_run": True, "rule_id": rule["id"], "would_delete": report, "count": len(report),
+                        "would_move": moves})
+    for r in doomed + give_way:
         for cid in reversed(_campaign_family_ids(r["id"])):
             content_module.delete_campaign(cid)
+    from .. import scheduling as scheduling_for_moves
+    for m in moves:
+        scheduling_for_moves.apply_drag(m["id"], m["to"], "with_dependents", actor_id=g.user["id"])
     db.execute("UPDATE scheduling_rules SET anchor_date = ? WHERE id = ?", (anchor.isoformat(), rule["id"]))
     from .. import scheduling as scheduling_module
     scheduling_module.materialize_rule(rule["id"])
     today = posting_module.local_today()
     content_module.even_out_daily_counts(today)
     content_module.backfill_unscheduled_ideas()
-    return jsonify({"dry_run": False, "deleted": report, "count": len(report), "anchor": anchor.isoformat()})
+    return jsonify({"dry_run": False, "deleted": report, "count": len(report), "moved": moves,
+                    "anchor": anchor.isoformat()})
 
 
 @bp.route("/api/admin/reshuffle", methods=["POST"])
