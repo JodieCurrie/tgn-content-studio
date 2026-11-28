@@ -355,6 +355,88 @@ def admin_even_out():
     return jsonify({"ok": True})
 
 
+def _campaign_family_ids(root_id):
+    ids, stack = [], [root_id]
+    while stack:
+        cid = stack.pop()
+        if cid in ids:
+            continue
+        ids.append(cid)
+        stack.extend(r["id"] for r in db.query("SELECT id FROM campaigns WHERE depends_on_campaign_id = ?", (cid,)))
+    return ids
+
+
+def _is_untouched_placeholder(campaign_id, default_title):
+    row = db.row_to_dict(db.query_one("SELECT title, source_idea_id FROM campaigns WHERE id = ?", (campaign_id,)))
+    if not row or row["source_idea_id"]:
+        return False
+    for cid in _campaign_family_ids(campaign_id):
+        c = db.row_to_dict(db.query_one("SELECT title, source_idea_id FROM campaigns WHERE id = ?", (cid,)))
+        if c["source_idea_id"]:
+            return False
+        if not (c["title"] == default_title or c["title"].startswith(default_title + " —")):
+            return False
+        if db.query_one(
+            """SELECT 1 FROM content_outputs WHERE campaign_id = ?
+               AND (posted_at IS NOT NULL OR final_media_drive_id IS NOT NULL) LIMIT 1""", (cid,)):
+            return False
+        if db.query_one("SELECT 1 FROM tasks WHERE campaign_id = ? AND status != 'not_started' LIMIT 1", (cid,)):
+            return False
+    return True
+
+
+@bp.route("/api/admin/targeted-cleanup", methods=["POST"])
+@login_required
+def admin_targeted_cleanup():
+    """Nov 2026: after the Targeted run was shifted a week, the recurring rule
+    kept spawning empty 'New Targeted Campaign' sets on its OLD slots. This
+    re-anchors the rule to the new rhythm and deletes those untouched
+    placeholders (off-rhythm ones, and extra blanks sharing a day with
+    another Targeted campaign). dry_run (default true) only reports."""
+    if not g.user["role_is_admin"]:
+        return _forbidden()
+    data = request.get_json(force=True) or {}
+    try:
+        anchor = date.fromisoformat(data.get("anchor"))
+    except Exception:
+        return jsonify({"error": "Give the new anchor date like 2026-12-02."}), 400
+    rule = db.row_to_dict(db.query_one(
+        "SELECT * FROM scheduling_rules WHERE rule_type = 'biweekly' AND active = 1 ORDER BY id LIMIT 1"))
+    if not rule:
+        return jsonify({"error": "No active biweekly (Targeted) rule."}), 404
+    step = rule["interval_days"] or 14
+    rhythm = {(anchor + timedelta(days=step * k)).isoformat() for k in range(0, 120)}
+    default_title = rule["default_title"] or "New Targeted Campaign"
+    roots = db.rows_to_list(db.query(
+        """SELECT id, publish_date, title FROM campaigns
+           WHERE primary_content_type_id = ? AND depends_on_campaign_id IS NULL ORDER BY publish_date, id""",
+        (rule["content_type_id"],)))
+    by_date = {}
+    for r in roots:
+        by_date.setdefault(r["publish_date"], []).append(r)
+    doomed = []
+    for d, group in by_date.items():
+        blanks = [r for r in group if _is_untouched_placeholder(r["id"], default_title)]
+        if d not in rhythm:
+            doomed.extend(blanks)
+        elif len(group) > 1:
+            keep = next((r for r in group if r not in blanks), group[0])
+            doomed.extend(r for r in blanks if r["id"] != keep["id"])
+    report = [{"id": r["id"], "date": r["publish_date"], "title": r["title"]} for r in doomed]
+    if data.get("dry_run", True):
+        return jsonify({"dry_run": True, "rule_id": rule["id"], "would_delete": report, "count": len(report)})
+    for r in doomed:
+        for cid in reversed(_campaign_family_ids(r["id"])):
+            content_module.delete_campaign(cid)
+    db.execute("UPDATE scheduling_rules SET anchor_date = ? WHERE id = ?", (anchor.isoformat(), rule["id"]))
+    from .. import scheduling as scheduling_module
+    scheduling_module.materialize_rule(rule["id"])
+    today = posting_module.local_today()
+    content_module.even_out_daily_counts(today)
+    content_module.backfill_unscheduled_ideas()
+    return jsonify({"dry_run": False, "deleted": report, "count": len(report), "anchor": anchor.isoformat()})
+
+
 @bp.route("/api/admin/reshuffle", methods=["POST"])
 @login_required
 def admin_reshuffle():
