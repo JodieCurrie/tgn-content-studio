@@ -1279,5 +1279,103 @@ def even_out_daily_counts(today=None, horizon_days=371):
             counts[target.isoformat()] = counts.get(target.isoformat(), 0) + camp["n_counted"]
             surplus -= camp["n_counted"]
             moved += 1
+    settled = settle_non_filler_collisions(today, horizon_days)
     created = fill_weekly_filler_gaps(today)
-    return {"moved": moved, "created": len(created)}
+    return {"moved": moved, "settled": settled, "created": len(created)}
+
+
+# Nov 2026, per Jodie: only Instagram/TikTok posts count towards the two a
+# day (blogs and YouTube-only content sit outside it), and ANY of those posts
+# can be moved to keep it at two — not just filler. Days that are still over
+# once the filler has slid away are collisions between campaign content
+# (a highlight / repost landing on a monthly item, say). The movable piece is
+# pushed LATER to the nearest day that is short, or into the nearest blank
+# filler slot (that empty placeholder is removed — the moved post now holds
+# the slot). Highlights/reposts are moved before anything else, always stay
+# after their parent and never jump past a sibling that should follow them.
+SETTLE_WINDOW_DAYS = 28
+
+
+def _blank_filler_on(iso, blank_titles):
+    row = db.query_one(
+        f"""SELECT c.id FROM campaigns c
+            JOIN content_types ct ON ct.id = c.primary_content_type_id
+           WHERE ct.category_key = 'filler' AND c.publish_date = ? AND c.depends_on_campaign_id IS NULL
+             AND c.source_idea_id IS NULL
+             AND c.title IN ({','.join('?' * len(blank_titles))})
+             AND NOT EXISTS (SELECT 1 FROM content_outputs o WHERE o.campaign_id = c.id
+                             AND (o.final_media_drive_id IS NOT NULL OR o.posted_at IS NOT NULL))
+           ORDER BY c.id DESC LIMIT 1""",
+        (iso, *blank_titles),
+    )
+    return row["id"] if row else None
+
+
+def settle_non_filler_collisions(today=None, horizon_days=371):
+    today = today or date.today()
+    end = today + timedelta(days=horizon_days)
+    counts = _output_counts_by_day(today, end + timedelta(days=SETTLE_WINDOW_DAYS))
+    blank_titles = sorted({r["label"] for r in db.query("SELECT label FROM content_types")})
+    moved = 0
+    day = today
+    while day <= end:
+        iso = day.isoformat()
+        guard = 0
+        while counts.get(iso, 0) > POSTS_PER_DAY_TARGET and guard < 6:
+            guard += 1
+            cands = db.rows_to_list(db.query(
+                f"""SELECT c.id, c.depends_on_campaign_id AS parent_id, ct.category_key,
+                           (SELECT COUNT(DISTINCT o.id) FROM content_outputs o
+                              JOIN output_platforms op ON op.output_id = o.id
+                              JOIN platforms p ON p.id = op.platform_id
+                             WHERE o.campaign_id = c.id AND p.key IN ({_COUNTED_PLATFORM_PLACEHOLDERS})) AS n_counted
+                    FROM campaigns c JOIN content_types ct ON ct.id = c.primary_content_type_id
+                   WHERE c.publish_date = ? AND ct.category_key != 'filler'
+                     AND NOT EXISTS (SELECT 1 FROM content_outputs o2 WHERE o2.campaign_id = c.id AND o2.posted_at IS NOT NULL)""",
+                (*COUNTED_PLATFORM_KEYS, iso),
+            ))
+            # Follow-ups first (they ride on a parent), then standalone monthly
+            # items; a campaign root that others follow is left where it is.
+            cands = [c for c in cands if c["n_counted"] and (
+                c["parent_id"] or not db.query_one(
+                    "SELECT 1 FROM campaigns WHERE depends_on_campaign_id = ?", (c["id"],)))]
+            cands.sort(key=lambda c: (c["parent_id"] is None, -c["id"]))
+            placed = False
+            for cand in cands:
+                limit = day + timedelta(days=SETTLE_WINDOW_DAYS)
+                if cand["parent_id"]:
+                    nxt = db.query_one(
+                        """SELECT MIN(publish_date) AS d FROM campaigns
+                           WHERE depends_on_campaign_id = ? AND id != ? AND publish_date >= ?""",
+                        (cand["parent_id"], cand["id"], iso),
+                    )
+                    if nxt and nxt["d"]:
+                        # strictly before the next sibling (which comes after this one)
+                        limit = min(limit, date.fromisoformat(nxt["d"]) - timedelta(days=1))
+                target = None
+                probe = day + timedelta(days=1)
+                while probe <= limit:
+                    if _is_posting_weekday(probe):
+                        pi = probe.isoformat()
+                        if counts.get(pi, 0) + cand["n_counted"] <= POSTS_PER_DAY_TARGET:
+                            target = probe
+                            break
+                        blank = _blank_filler_on(pi, blank_titles)
+                        if blank and counts.get(pi, 0) - 1 + cand["n_counted"] <= POSTS_PER_DAY_TARGET:
+                            delete_campaign(blank)
+                            counts[pi] = counts.get(pi, 0) - 1
+                            target = probe
+                            break
+                    probe += timedelta(days=1)
+                if not target:
+                    continue
+                scheduling.move_campaign_to_date(cand["id"], target.isoformat())
+                counts[iso] = counts.get(iso, 0) - cand["n_counted"]
+                counts[target.isoformat()] = counts.get(target.isoformat(), 0) + cand["n_counted"]
+                moved += 1
+                placed = True
+                break
+            if not placed:
+                break
+        day += timedelta(days=1)
+    return moved
